@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         山东交通学院期末评价助手
 // @namespace    https://jpv2-2.mycospxk.com/
-// @version      1.1.0
-// @description  从未完成列表启动，显示逐题填写进度，支持多教师问卷。
+// @version      1.2.0
+// @description  显示逐题填写进度，可选自动提交并继续评价下一位教师或下一门课程。
+// @icon         https://raw.githubusercontent.com/cao-gift/sdjtu-final-evaluation-assistant/main/sdjtu-icon.png
 // @match        https://jpv2-2.mycospxk.com/wx/ver4.8.0/index.html*
 // @run-at       document-idle
 // @grant        none
@@ -25,18 +26,27 @@
     completedTeacher: '[class*="TaskMainContent_complete_icon-"]',
     dialog: '.am-modal-wrap, .ant-modal-wrap, [role="dialog"], [aria-modal="true"]',
     reason: 'textarea[placeholder="请填写原因"]',
+    submissionNotice: '[class*="index_ConfirmText-"]',
+    completion: '[class*="TaskComplete_task_complete-"]',
+    success: '[class*="TaskMainContent_success_msg-"]',
     next: '[class*="TaskMainContent_next_btn-"]',
   };
   const agree = '同意';
   const stronglyAgree = '非常同意';
   const preferencesKey = 'mycos-review-assistant:auto';
   const openedReasons = new WeakSet();
+  const clickedControls = new WeakSet();
   let refreshTimer;
   let stepTimer;
   let openTimer;
   let openingCourse = '';
   let courseMessage = '';
   let run;
+  let autoSubmit = false;
+  let autoMessage = '';
+  let autoAction;
+  let autoTimer;
+  let lastSubmission;
   let automatic = readAutomatic();
 
   function readAutomatic() {
@@ -68,6 +78,7 @@
       #mycos-review-assistant [data-context] { color: #395475; overflow-wrap: anywhere; }
       #mycos-review-assistant [role="status"] { margin: 5px 0 8px; }
       #mycos-review-assistant [data-controls] { display: flex; flex-wrap: wrap; gap: 7px; }
+      #mycos-review-assistant [data-auto] { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
       #mycos-review-assistant button {
         min-height: 34px; padding: 4px 12px; border: 1px solid #adbfda; border-radius: 7px;
         font: inherit; background: #fff; color: #244471; cursor: pointer;
@@ -96,6 +107,7 @@
       <button type="button" data-action="pause">暂停填写</button>
       <button type="button" data-action="next">下一位教师</button>
     </div>
+    <label data-auto><input type="checkbox" data-action="auto-submit" autocomplete="off"> 自动提交并继续</label>
     <details>
       <summary>高分原因预填</summary>
       <textarea aria-label="高分原因预填" rows="2" maxlength="300"
@@ -108,11 +120,14 @@
   const fillButton = panel.querySelector('[data-action="fill"]');
   const pauseButton = panel.querySelector('[data-action="pause"]');
   const nextButton = panel.querySelector('[data-action="next"]');
+  const autoToggle = panel.querySelector('[data-action="auto-submit"]');
+  const autoOption = autoToggle.closest('label');
   const context = panel.querySelector('[data-context]');
   const progress = panel.querySelector('progress');
   const reasonInput = panel.querySelector('textarea');
   const reasonSettings = panel.querySelector('details');
   const status = panel.querySelector('[role="status"]');
+  autoToggle.checked = false;
 
   function setAutomatic(enabled) {
     automatic = enabled;
@@ -126,6 +141,7 @@
   startButton.addEventListener('click', openCourse);
   fillButton.addEventListener('click', () => {
     if (automatic && run && run.position === run.questions.length) run = undefined;
+    autoMessage = '';
     setAutomatic(true);
     refresh();
   });
@@ -136,6 +152,13 @@
   nextButton.addEventListener('click', () => {
     nativeNext()?.click();
   });
+  autoToggle.addEventListener('change', () => {
+    autoSubmit = autoToggle.checked;
+    autoMessage = '';
+    clearAutoAction();
+    refresh();
+  });
+  document.addEventListener('click', watchSiteClick, true);
   reasonInput.addEventListener('input', scheduleRefresh);
 
   const observer = new MutationObserver(records => {
@@ -144,8 +167,9 @@
   observer.observe(document.body, {
     childList: true,
     subtree: true,
+    characterData: true,
     attributes: true,
-    attributeFilter: ['class', 'style', 'disabled', 'aria-hidden'],
+    attributeFilter: ['class', 'style', 'disabled', 'aria-hidden', 'aria-disabled', 'aria-busy'],
   });
   document.addEventListener('change', event => {
     if (!panel.contains(event.target)) scheduleRefresh();
@@ -184,6 +208,12 @@
     return !element.matches(':disabled, [readonly], [aria-disabled="true"]');
   }
 
+  function isEnabledButton(element) {
+    return isVisible(element) && isEditable(element) && !element.closest(
+      '.ant-btn-disabled, .ant-btn-loading, .am-button-disabled, [aria-busy="true"], [aria-disabled="true"]'
+    );
+  }
+
   function setStatus(message) {
     if (status.textContent !== message) status.textContent = message;
   }
@@ -215,6 +245,7 @@
     }
 
     setAutomatic(true);
+    autoMessage = '';
     const heading = course.querySelector(selectors.courseListTitle);
     openingCourse = heading.firstElementChild?.textContent.trim() || '课程';
     courseMessage = '';
@@ -237,10 +268,13 @@
     fillButton.hidden = !answering;
     pauseButton.hidden = !answering || !automatic;
     reasonSettings.hidden = !answering;
+    autoOption.hidden = !answering && !listing;
 
     if (!answering) {
       stopSteps();
+      clearAutoAction();
       run = undefined;
+      if (/^#\/middle-page\//i.test(hash)) lastSubmission = undefined;
       progress.hidden = true;
       nextButton.hidden = true;
       if (listing) {
@@ -257,11 +291,12 @@
       openingCourse = '';
     }
     courseMessage = '';
-    showQuestionnaire(advance);
+    const view = showQuestionnaire(advance);
+    runAutoSubmit(view);
   }
 
   function showQuestionnaire(advance) {
-    const { current, description } = teacherProgress();
+    const { current, index, description } = teacherProgress();
     const course = visibleElement(selectors.courseTitle)?.textContent.trim();
     const label = [course, description].filter(Boolean).join(' · ');
     if (context.textContent !== label) context.textContent = label;
@@ -274,26 +309,31 @@
       ? Array.from(form.querySelectorAll(selectors.question)).filter(isVisible) : [];
     const reason = visibleElement(selectors.reason);
     const next = nativeNext();
+    const notice = visibleElement(selectors.submissionNotice);
+    const completion = visibleElement(selectors.completion);
     nextButton.hidden = !next;
     if (next) nextButton.textContent = next.textContent.trim();
-    const dialogOpen = reason || next || visibleElement(selectors.dialog);
+    const dialogOpen = reason || next || notice || completion || visibleElement(selectors.dialog);
+    const view = { submit, questions, reason, next, notice, completion, dialogOpen };
     fillButton.disabled = Boolean(dialogOpen || !questions.length);
     fillButton.textContent = automatic ? '填当前问卷' : '继续填写';
 
     if (fillButton.disabled || !automatic) {
       stopSteps();
       showProgress();
-      if (reason) setStatus(automatic ? handleReason(reason) : '已暂停，请在网页弹窗填写原因。');
+      if (completion) setStatus('评价完成。');
+      else if (reason) setStatus(automatic ? handleReason(reason) : '已暂停，请在网页弹窗填写原因。');
       else if (next) setStatus('提交成功。点击下一步继续评价。');
       else if (dialogOpen) setStatus('请先处理网页弹窗。');
       else if (readOnly) setStatus('当前问卷不可填写，可切换到待评教师。');
       else if (!questions.length) setStatus('正在等候问卷加载…');
       else setStatus('已暂停。点击「继续填写」可接着填写。');
-      return;
+      return view;
     }
 
     run ??= {
-      form, teacher: current, questions: [], seen: new WeakSet(), position: 0,
+      form, teacher: current, key: JSON.stringify([course, index, current?.textContent.trim()]),
+      questions: [], seen: new WeakSet(), position: 0,
       ratings: 0, suggestions: 0, review: 0, ratingIndex: 0,
     };
     for (const question of questions) {
@@ -311,12 +351,13 @@
     if (run.position < run.questions.length) {
       setStatus(`正在填写第 ${run.position + 1}/${run.questions.length} 题…`);
       queueStep();
-      return;
+      return view;
     }
 
     const results = [`已选 ${run.ratings} 项`, `建议 ${run.suggestions} 项`];
     if (run.review) results.push(`需检查 ${run.review} 项`);
     setStatus(`填写完成 · ${results.join(' · ')}。请核对后提交。`);
+    return view;
   }
 
   function showProgress() {
@@ -333,6 +374,175 @@
     return undefined;
   }
 
+  function buttonText(button) {
+    return button.textContent.replace(/\s+/g, '');
+  }
+
+  function findConfirm(dialog) {
+    return Array.from(dialog?.querySelectorAll('button, [role="button"], .am-modal-button') || [])
+      .find(control => isVisible(control) && /^确定(?:[（(]\d+(?:\.\d+)?秒?s?[）)])?$/.test(buttonText(control)));
+  }
+
+  function watchSiteClick(event) {
+    if (!autoSubmit || !(event.target instanceof Element) || panel.contains(event.target)) return;
+    const control = event.target.closest('button, [role="button"], .am-modal-button');
+    if (!control) return;
+    const dialog = control.closest(`${selectors.submissionNotice}, ${selectors.dialog}`);
+    if (dialog && buttonText(control) === '取消') {
+      stopAutoSubmit('已取消本次提交，自动提交已关闭。');
+    } else if (run && control.matches(selectors.submit)) {
+      markSubmission();
+    } else if (run && dialog && buttonText(control) === '确定'
+      && (dialog.matches(selectors.submissionNotice) || dialog.querySelector(selectors.reason))) {
+      if (dialog.matches(selectors.submissionNotice)) clickedControls.add(control);
+      markSubmission();
+    }
+  }
+
+  function stopAutoSubmit(message) {
+    autoSubmit = false;
+    autoToggle.checked = false;
+    autoMessage = message;
+    clearAutoAction();
+    setStatus(message);
+  }
+
+  function clearAutoAction() {
+    clearTimeout(autoTimer);
+    autoTimer = undefined;
+    autoAction = undefined;
+  }
+
+  function waitForAutoAction(action) {
+    if (autoAction?.target !== action.target || autoAction?.kind !== action.kind) {
+      clearAutoAction();
+      autoAction = { ...action, readyAt: Date.now() + action.delay };
+    }
+    const remaining = autoAction.readyAt - Date.now();
+    if (remaining > 0) {
+      if (action.message) setStatus(action.message);
+      if (autoTimer === undefined) {
+        autoTimer = setTimeout(() => {
+          autoTimer = undefined;
+          refresh();
+        }, remaining);
+      }
+      return;
+    }
+
+    clearAutoAction();
+    action.click();
+  }
+
+  function runAutoSubmit(view) {
+    if (autoMessage) setStatus(autoMessage);
+    if (!autoSubmit || !automatic) {
+      clearAutoAction();
+      return;
+    }
+    if (view.completion) {
+      stopAutoSubmit('评价完成，自动提交已结束。');
+      return;
+    }
+    const action = nextAutoAction(view);
+    if (action) waitForAutoAction(action);
+    else clearAutoAction();
+  }
+
+  function nextAutoAction({ submit, questions, reason, next, notice, dialogOpen }) {
+    if (next && visibleElement(selectors.success)?.textContent.trim() === '提交成功'
+        && isEnabledButton(next) && !clickedControls.has(next)) {
+      return {
+        target: next, kind: 'next', delay: 700, message: `提交成功，即将进入「${buttonText(next)}」。`,
+        click: () => {
+          clickedControls.add(next);
+          next.click();
+          scheduleRefresh();
+        },
+      };
+    }
+    if (notice && notice.querySelector('p')?.textContent.trim() === '提交说明') {
+      const confirm = findConfirm(notice);
+      if (confirm && buttonText(confirm) === '确定' && isEnabledButton(confirm) && !clickedControls.has(confirm)) {
+        return submitAction(confirm, 'confirm', 400, '网页倒计时已结束，即将确认提交。');
+      }
+      setStatus(clickedControls.has(confirm) ? '已点击确定，等待提交结果…' : '等待网页提交倒计时结束…');
+      return undefined;
+    }
+    if (reason) {
+      const dialog = reason.closest(selectors.dialog);
+      const confirm = findConfirm(dialog);
+      const preset = reasonInput.value.trim();
+      if (preset && reason.value.trim() === preset && reasonFits(reason, preset)
+          && isEnabledButton(confirm) && buttonText(confirm) === '确定' && !clickedControls.has(confirm)) {
+        return submitAction(confirm, 'reason', 450, '已带入高分原因，即将确认。');
+      }
+      setStatus('请核对高分原因，并在网页弹窗中确认。');
+      return undefined;
+    }
+    if (dialogOpen) return undefined;
+    if (!run || run.position < run.questions.length || !questions.length) return undefined;
+
+    if (lastSubmission?.key === run.key) {
+      const elapsed = Date.now() - lastSubmission.at;
+      if (elapsed >= 20000) stopAutoSubmit('未收到提交结果，自动提交已关闭。请查看网页提示。');
+      else return {
+        target: run.form, kind: 'result', delay: 20000 - elapsed, message: '正在等待网页返回提交结果…',
+        click: () => stopAutoSubmit('未收到提交结果，自动提交已关闭。请查看网页提示。'),
+      };
+      return undefined;
+    }
+    if (!canAutoSubmit(questions)) {
+      setStatus('有题目需要检查或补填，等待你处理。');
+      return undefined;
+    }
+    if (isEnabledButton(submit) && /^(提交|下一页|下一位.+)$/.test(buttonText(submit))) {
+      return submitAction(submit, 'submit', 800, '本页填写完成，即将点击网页提交按钮。');
+    }
+    return undefined;
+  }
+
+  function submitAction(control, kind, delay, message) {
+    return {
+      target: control, kind, delay, message,
+      click: () => {
+        clickedControls.add(control);
+        markSubmission();
+        control.click();
+        scheduleRefresh();
+      },
+    };
+  }
+
+  function markSubmission() {
+    if (run) lastSubmission = { key: run.key, at: Date.now() };
+  }
+
+  function canAutoSubmit(questions) {
+    let foundAnswer = false;
+    for (const question of questions) {
+      for (const radios of radioGroups(question)) {
+        if (!radios.some(isEditable)) continue;
+        const checked = radios.find(radio => radio.checked);
+        if (!checked) return false;
+        const allowed = radios.some(radio => [agree, stronglyAgree].includes(rateText(radio)));
+        if (allowed && ![agree, stronglyAgree].includes(rateText(checked))) return false;
+        foundAnswer = true;
+      }
+
+      const inputs = Array.from(question.querySelectorAll(
+        'input:not([type="hidden"], [type="radio"], [type="button"]), textarea, select'
+      )).filter(field => isVisible(field.closest('label') || field) && isEditable(field));
+      const boxes = inputs.filter(field => field.type === 'checkbox');
+      const fields = inputs.filter(field => field.type !== 'checkbox');
+      if (boxes.length && !boxes.some(box => box.checked)) return false;
+      if (fields.some(field => !field.value.trim())) return false;
+      if (question.querySelector('[role="slider"], input[type="range"], [contenteditable="true"]')) return false;
+      if (boxes.length || fields.length) foundAnswer = true;
+    }
+    return foundAnswer;
+  }
+
   function teacherProgress() {
     const list = document.querySelector(selectors.teachers);
     if (!list) return {};
@@ -347,7 +557,7 @@
     const pending = teachers.filter(entry => !entry.querySelector(selectors.completedTeacher)).length;
     const description = [name && `当前 ${name}`, teachers.length && `待评教师 ${pending}/${teachers.length}`]
       .filter(Boolean).join(' · ');
-    return { current, description };
+    return { current, index: entries.indexOf(current), description };
   }
 
   function rateText(radio) {
@@ -418,18 +628,12 @@
   }
 
   function handleReason(field) {
-    const dialog = field.closest('.am-modal, .ant-modal, [role="dialog"]')
-      || field.closest(selectors.dialog);
-    const prompt = dialog?.textContent || '';
-    if (!/评价较\s*高|评价.{0,10}偏高|为什么.{0,15}评价高|高分原因/.test(prompt)
-        || /评价较\s*低|评价为.{0,5}不合格/.test(prompt)) {
-      return '请按页面提示填写评价原因。';
-    }
+    const prompt = reasonPrompt(field);
+    if (!asksForHighScoreReason(prompt)) return '请按页面提示填写评价原因。';
     if (field.value.trim()) return '请核对原因后在弹窗确认。';
 
     const value = reasonInput.value.trim();
-    const minimum = Number(prompt.match(/(?:大于等于|不少于|至少)\s*(\d+)\s*(?:个)?字/)?.[1] || 1);
-    const maximum = field.maxLength > 0 ? field.maxLength : Infinity;
+    const { minimum, maximum } = reasonLimits(field, prompt);
     if (!openedReasons.has(field)) {
       openedReasons.add(field);
       if (!value || value.length < minimum || value.length > maximum) field.focus();
@@ -440,6 +644,31 @@
 
     setFieldValue(field, value);
     return '已带入高分原因，请核对后在弹窗确认。';
+  }
+
+  function reasonPrompt(field) {
+    const dialog = field.closest('.am-modal, .ant-modal, [role="dialog"]')
+      || field.closest(selectors.dialog);
+    return dialog?.textContent || '';
+  }
+
+  function reasonLimits(field, prompt) {
+    return {
+      minimum: Number(prompt.match(/(?:大于等于|不少于|至少)\s*(\d+)\s*(?:个)?字/)?.[1] || 1),
+      maximum: field.maxLength > 0 ? field.maxLength : Infinity,
+    };
+  }
+
+  function reasonFits(field, value) {
+    const prompt = reasonPrompt(field);
+    if (!asksForHighScoreReason(prompt)) return false;
+    const { minimum, maximum } = reasonLimits(field, prompt);
+    return value.length >= minimum && value.length <= maximum;
+  }
+
+  function asksForHighScoreReason(prompt) {
+    return /评价较\s*高|评价.{0,10}偏高|为什么.{0,15}评价高|高分原因/.test(prompt)
+      && !/评价较\s*低|评价为.{0,5}不合格/.test(prompt);
   }
 })();
 

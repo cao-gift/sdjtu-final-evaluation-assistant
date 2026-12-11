@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         山东交通学院期末评价助手
 // @namespace    https://jpv2-2.mycospxk.com/
-// @version      1.0.1
-// @description  在每位教师的问卷中填选同意或非常同意，并将空白建议填为无。
+// @version      1.1.0
+// @description  从未完成列表启动，显示逐题填写进度，支持多教师问卷。
 // @match        https://jpv2-2.mycospxk.com/wx/ver4.8.0/index.html*
 // @run-at       document-idle
 // @grant        none
@@ -13,6 +13,9 @@
   'use strict';
 
   const selectors = {
+    course: '[class*="TaskListFinal_item-"]',
+    courseListTitle: '[class*="TaskListFinal_right-"] > p',
+    courseTitle: '[class*="TaskMainContent_course_name_inner-"]',
     form: '[class*="index_answer-"]',
     question: '[class*="index_subjectItem-"]',
     title: '[class*="_title-"]',
@@ -22,14 +25,18 @@
     completedTeacher: '[class*="TaskMainContent_complete_icon-"]',
     dialog: '.am-modal-wrap, .ant-modal-wrap, [role="dialog"], [aria-modal="true"]',
     reason: 'textarea[placeholder="请填写原因"]',
+    next: '[class*="TaskMainContent_next_btn-"]',
   };
   const agree = '同意';
   const stronglyAgree = '非常同意';
   const preferencesKey = 'mycos-review-assistant:auto';
-  const attemptedChoices = new WeakSet();
-  const attemptedSuggestions = new WeakSet();
   const openedReasons = new WeakSet();
-  let timer;
+  let refreshTimer;
+  let stepTimer;
+  let openTimer;
+  let openingCourse = '';
+  let courseMessage = '';
+  let run;
   let automatic = readAutomatic();
 
   function readAutomatic() {
@@ -45,45 +52,90 @@
   if (document.getElementById(panel.id)) return;
 
   panel.setAttribute('aria-label', '山东交通学院期末评价助手');
-  panel.style.cssText = [
-    'position:fixed', 'z-index:2147483647', 'right:8px', 'bottom:64px',
-    'width:min(270px,calc(100vw - 16px))', 'box-sizing:border-box',
-    'background:#fff', 'color:#17233b', 'border:1px solid #cdd6e7',
-    'border-radius:8px', 'box-shadow:0 2px 12px #17233b26',
-    'padding:8px 10px', 'font:13px/1.5 system-ui,sans-serif',
-  ].join(';');
   panel.hidden = true;
   panel.innerHTML = `
+    <style>
+      #mycos-review-assistant {
+        position: fixed; z-index: 2147483647; right: 10px; bottom: 12px;
+        width: min(308px, calc(100vw - 20px)); box-sizing: border-box;
+        padding: 12px; border: 1px solid #cdd8eb; border-radius: 12px;
+        background: #fff; color: #17233b; box-shadow: 0 4px 18px #17345926;
+        font: 13px/1.5 system-ui, sans-serif;
+      }
+      #mycos-review-assistant[data-page="answer"] { bottom: 64px; }
+      #mycos-review-assistant [hidden] { display: none !important; }
+      #mycos-review-assistant [data-heading] { margin: 0 0 4px; font-size: 15px; font-weight: 650; }
+      #mycos-review-assistant [data-context] { color: #395475; overflow-wrap: anywhere; }
+      #mycos-review-assistant [role="status"] { margin: 5px 0 8px; }
+      #mycos-review-assistant [data-controls] { display: flex; flex-wrap: wrap; gap: 7px; }
+      #mycos-review-assistant button {
+        min-height: 34px; padding: 4px 12px; border: 1px solid #adbfda; border-radius: 7px;
+        font: inherit; background: #fff; color: #244471; cursor: pointer;
+      }
+      #mycos-review-assistant [data-action="start"],
+      #mycos-review-assistant [data-action="fill"],
+      #mycos-review-assistant [data-action="next"] {
+        background: #2858ba; border-color: #2858ba; color: #fff; font-weight: 600;
+      }
+      #mycos-review-assistant button:disabled { opacity: .55; cursor: default; }
+      #mycos-review-assistant progress { display: block; width: 100%; accent-color: #2858ba; }
+      #mycos-review-assistant details { margin-top: 8px; }
+      #mycos-review-assistant summary { cursor: pointer; }
+      #mycos-review-assistant textarea {
+        width: 100%; box-sizing: border-box; margin-top: 4px; padding: 5px;
+        border: 1px solid #adbfda; border-radius: 6px; font: inherit;
+      }
+    </style>
+    <div data-heading>山东交通学院期末评价助手</div>
+    <div data-context></div>
+    <div role="status"></div>
+    <progress aria-label="当前问卷已处理题数" hidden></progress>
+    <div data-controls>
+      <button type="button" data-action="start">开始评价</button>
+      <button type="button" data-action="fill">填当前问卷</button>
+      <button type="button" data-action="pause">暂停填写</button>
+      <button type="button" data-action="next">下一位教师</button>
+    </div>
     <details>
-      <summary style="cursor:pointer;font-weight:600">山东交通学院期末评价助手</summary>
-      <div style="display:flex;gap:10px;align-items:center;margin:6px 0">
-        <button type="button" data-action="fill">填当前问卷</button>
-        <label><input type="checkbox" data-action="automatic"> 自动填</label>
-      </div>
-      <label style="display:block">高分原因预填
-        <textarea rows="2" maxlength="300" style="display:block;width:100%;box-sizing:border-box;"
-          placeholder="按实际情况填写，弹窗出现后可带入"></textarea>
-      </label>
+      <summary>高分原因预填</summary>
+      <textarea aria-label="高分原因预填" rows="2" maxlength="300"
+        placeholder="按实际情况填写，弹窗出现后可带入"></textarea>
     </details>
-    <div role="status" style="margin-top:4px"></div>`;
+  `;
   document.body.append(panel);
 
-  const automaticToggle = panel.querySelector('[data-action="automatic"]');
+  const startButton = panel.querySelector('[data-action="start"]');
   const fillButton = panel.querySelector('[data-action="fill"]');
+  const pauseButton = panel.querySelector('[data-action="pause"]');
+  const nextButton = panel.querySelector('[data-action="next"]');
+  const context = panel.querySelector('[data-context]');
+  const progress = panel.querySelector('progress');
   const reasonInput = panel.querySelector('textarea');
+  const reasonSettings = panel.querySelector('details');
   const status = panel.querySelector('[role="status"]');
 
-  automaticToggle.checked = automatic;
-  automaticToggle.addEventListener('change', () => {
-    automatic = automaticToggle.checked;
+  function setAutomatic(enabled) {
+    automatic = enabled;
     try {
       sessionStorage.setItem(preferencesKey, automatic ? 'on' : 'off');
     } catch {
       // 仍可在当前页面切换。
     }
+  }
+
+  startButton.addEventListener('click', openCourse);
+  fillButton.addEventListener('click', () => {
+    if (automatic && run && run.position === run.questions.length) run = undefined;
+    setAutomatic(true);
     refresh();
   });
-  fillButton.addEventListener('click', () => refresh(true));
+  pauseButton.addEventListener('click', () => {
+    setAutomatic(false);
+    refresh();
+  });
+  nextButton.addEventListener('click', () => {
+    nativeNext()?.click();
+  });
   reasonInput.addEventListener('input', scheduleRefresh);
 
   const observer = new MutationObserver(records => {
@@ -102,11 +154,24 @@
   refresh();
 
   function scheduleRefresh() {
-    if (timer !== undefined) return;
-    timer = setTimeout(() => {
-      timer = undefined;
+    if (refreshTimer !== undefined) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
       refresh();
-    }, 100);
+    }, 60);
+  }
+
+  function queueStep() {
+    if (stepTimer !== undefined) return;
+    stepTimer = setTimeout(() => {
+      stepTimer = undefined;
+      refresh(true);
+    }, 110);
+  }
+
+  function stopSteps() {
+    clearTimeout(stepTimer);
+    stepTimer = undefined;
   }
 
   function isVisible(element) {
@@ -123,50 +188,154 @@
     if (status.textContent !== message) status.textContent = message;
   }
 
-  function refresh(manual = false) {
-    const answering = /^#\/my-task\/answer-final-evaluate(?:[/?]|$)/i.test(location.hash);
-    panel.hidden = !answering;
-    if (!answering) return;
+  function visibleElement(selector) {
+    return Array.from(document.querySelectorAll(selector)).find(isVisible);
+  }
 
-    const progress = teacherProgress();
-    const prefix = progress ? `${progress}。 ` : '';
-    const reason = Array.from(document.querySelectorAll(selectors.reason)).find(isVisible);
-    if (reason) {
-      fillButton.disabled = true;
-      setStatus(prefix + handleReason(reason));
+  function firstPendingCourse() {
+    return Array.from(document.querySelectorAll(selectors.course)).find(card => {
+      if (!isVisible(card) || card.closest('.am-tabs-pane-wrap-inactive')) return false;
+      const heading = card.querySelector(selectors.courseListTitle);
+      return heading && Array.from(heading.children).some(child => child.textContent.trim() === '进行中');
+    });
+  }
+
+  function openCourse() {
+    if (openingCourse) return;
+    if (visibleElement(selectors.dialog)) {
+      courseMessage = '请先关闭网页弹窗，再点「开始评价」。';
+      refresh();
+      return;
+    }
+    const course = firstPendingCourse();
+    if (!course) {
+      courseMessage = '请切到「未完成」，等课程列表显示「进行中」后再试。';
+      refresh();
       return;
     }
 
-    const form = Array.from(document.querySelectorAll(selectors.form)).find(isVisible);
+    setAutomatic(true);
+    const heading = course.querySelector(selectors.courseListTitle);
+    openingCourse = heading.firstElementChild?.textContent.trim() || '课程';
+    courseMessage = '';
+    openTimer = setTimeout(() => {
+      openingCourse = '';
+      courseMessage = '课程尚未打开，请查看页面提示，或点课程名称手动进入。';
+      refresh();
+    }, 4500);
+    refresh();
+    course.click();
+  }
+
+  function refresh(advance = false) {
+    const hash = location.hash;
+    const answering = /^#\/my-task\/answer-final-evaluate(?:[/?]|$)/i.test(hash);
+    const listing = /^#\/my-task\/details\/(?:evaltocourse\/)?status=[^/]*&typeCode=Final(?:[&/?]|$)/i.test(hash);
+    panel.hidden = !answering && !listing;
+    panel.dataset.page = answering ? 'answer' : 'list';
+    startButton.hidden = !listing;
+    fillButton.hidden = !answering;
+    pauseButton.hidden = !answering || !automatic;
+    reasonSettings.hidden = !answering;
+
+    if (!answering) {
+      stopSteps();
+      run = undefined;
+      progress.hidden = true;
+      nextButton.hidden = true;
+      if (listing) {
+        context.textContent = '我的问卷 · 未完成';
+        startButton.disabled = Boolean(openingCourse);
+        setStatus(openingCourse ? `正在打开「${openingCourse}」…`
+          : courseMessage || '点击「开始评价」，打开第一门进行中的课程。');
+      }
+      return;
+    }
+
+    if (openingCourse) {
+      clearTimeout(openTimer);
+      openingCourse = '';
+    }
+    courseMessage = '';
+    showQuestionnaire(advance);
+  }
+
+  function showQuestionnaire(advance) {
+    const { current, description } = teacherProgress();
+    const course = visibleElement(selectors.courseTitle)?.textContent.trim();
+    const label = [course, description].filter(Boolean).join(' · ');
+    if (context.textContent !== label) context.textContent = label;
+
+    const form = visibleElement(selectors.form);
+    if (run && (run.form !== form || run.teacher !== current)) run = undefined;
     const submit = form?.querySelector(selectors.submit);
-    const ready = isVisible(submit) && isEditable(submit)
-      && !submit.classList.contains('am-button-disabled')
-      && !/^(已提交|已结束|已忽略|未开始)$/.test(submit.textContent.trim());
-    const dialogOpen = Array.from(document.querySelectorAll(selectors.dialog)).some(isVisible);
-    const questions = ready
-      ? Array.from(form.querySelectorAll(selectors.question)).filter(isVisible)
-      : [];
-    fillButton.disabled = !questions.length || dialogOpen;
+    const readOnly = Boolean(submit && /^(已提交|已结束|已忽略|未开始)$/.test(submit.textContent.trim()));
+    const questions = form && !readOnly
+      ? Array.from(form.querySelectorAll(selectors.question)).filter(isVisible) : [];
+    const reason = visibleElement(selectors.reason);
+    const next = nativeNext();
+    nextButton.hidden = !next;
+    if (next) nextButton.textContent = next.textContent.trim();
+    const dialogOpen = reason || next || visibleElement(selectors.dialog);
+    fillButton.disabled = Boolean(dialogOpen || !questions.length);
+    fillButton.textContent = automatic ? '填当前问卷' : '继续填写';
 
-    if (dialogOpen) {
-      setStatus(prefix + '请先处理页面弹窗。');
-      return;
-    }
-    if (fillButton.disabled) {
-      setStatus(prefix || '等候可填写的问卷。');
-      return;
-    }
-    if (!automatic && !manual) {
-      setStatus(prefix + '点击「填当前问卷」可填写本页。');
+    if (fillButton.disabled || !automatic) {
+      stopSteps();
+      showProgress();
+      if (reason) setStatus(automatic ? handleReason(reason) : '已暂停，请在网页弹窗填写原因。');
+      else if (next) setStatus('提交成功。点击下一步继续评价。');
+      else if (dialogOpen) setStatus('请先处理网页弹窗。');
+      else if (readOnly) setStatus('当前问卷不可填写，可切换到待评教师。');
+      else if (!questions.length) setStatus('正在等候问卷加载…');
+      else setStatus('已暂停。点击「继续填写」可接着填写。');
       return;
     }
 
-    setStatus(prefix + fillQuestions(questions, manual));
+    run ??= {
+      form, teacher: current, questions: [], seen: new WeakSet(), position: 0,
+      ratings: 0, suggestions: 0, review: 0, ratingIndex: 0,
+    };
+    for (const question of questions) {
+      if (run.seen.has(question)) continue;
+      run.seen.add(question);
+      run.questions.push(question);
+    }
+
+    if (advance && run.position < run.questions.length) {
+      const question = run.questions[run.position++];
+      if (isVisible(question) && form.contains(question)) fillQuestion(question, run);
+    }
+    showProgress();
+
+    if (run.position < run.questions.length) {
+      setStatus(`正在填写第 ${run.position + 1}/${run.questions.length} 题…`);
+      queueStep();
+      return;
+    }
+
+    const results = [`已选 ${run.ratings} 项`, `建议 ${run.suggestions} 项`];
+    if (run.review) results.push(`需检查 ${run.review} 项`);
+    setStatus(`填写完成 · ${results.join(' · ')}。请核对后提交。`);
+  }
+
+  function showProgress() {
+    progress.hidden = !run;
+    if (run) {
+      progress.max = run.questions.length;
+      progress.value = run.position;
+    }
+  }
+
+  function nativeNext() {
+    const next = visibleElement(selectors.next);
+    if (next && /^下一(位教师|门课程)$/.test(next.textContent.trim())) return next;
+    return undefined;
   }
 
   function teacherProgress() {
     const list = document.querySelector(selectors.teachers);
-    if (!list) return '';
+    if (!list) return {};
     const entries = Array.from(list.children).filter(isVisible);
     const current = entries.find(entry => entry.matches(selectors.activeTeacher)
       || entry.querySelector(selectors.activeTeacher));
@@ -176,8 +345,9 @@
       return text && text !== '课程题' && !text.startsWith('助教-');
     });
     const pending = teachers.filter(entry => !entry.querySelector(selectors.completedTeacher)).length;
-    return [name && `当前 ${name}`, teachers.length && `待评教师 ${pending}/${teachers.length}`]
+    const description = [name && `当前 ${name}`, teachers.length && `待评教师 ${pending}/${teachers.length}`]
       .filter(Boolean).join(' · ');
+    return { current, description };
   }
 
   function rateText(radio) {
@@ -185,7 +355,8 @@
     return (label?.textContent || radio.getAttribute('aria-label') || '')
       .normalize('NFKC')
       .replace(/\s+/g, '')
-      .replace(/^(?:[A-Z]|\d+)[.、:)]/, '');
+      .replace(/^(?:[A-Z]|\d+)[.、:)]/i, '')
+      .replace(/(?:\(\d+(?:\.\d+)?分\)|\d+(?:\.\d+)?分)$/, '');
   }
 
   function radioGroups(question) {
@@ -200,59 +371,41 @@
     return groups.values();
   }
 
-  function fillQuestions(questions, manual) {
-    let ratings = 0;
-    let suggestions = 0;
-    let review = 0;
-    let ratingIndex = 0;
-
-    for (const question of questions) {
-      for (const radios of radioGroups(question)) {
-        const allowed = radios.filter(radio => [agree, stronglyAgree].includes(rateText(radio)));
-        if (!allowed.length) {
-          if (!radios.some(radio => radio.checked) && radios.some(isEditable)) review++;
-          continue;
-        }
-        const preferred = ratingIndex++ % 2 === 0 ? agree : stronglyAgree;
-        if (!radios.some(radio => radio.checked) && (manual || !attemptedChoices.has(radios[0]))) {
-          const available = allowed.filter(isEditable);
-          const choice = available.find(radio => rateText(radio) === preferred) || available[0];
-          if (choice) {
-            attemptedChoices.add(radios[0]);
-            choice.click();
-          }
-        }
-        if (allowed.some(radio => radio.checked)) ratings++;
-        else if (radios.some(isEditable)) review++;
+  function fillQuestion(question, counts) {
+    for (const radios of radioGroups(question)) {
+      const allowed = radios.filter(radio => [agree, stronglyAgree].includes(rateText(radio)));
+      if (!allowed.length) {
+        if (!radios.some(radio => radio.checked) && radios.some(isEditable)) counts.review++;
+        continue;
       }
-
-      const title = question.querySelector(selectors.title)?.textContent || '';
-      const isSuggestion = /建议|意见|改进|有待改善|不足|想对.{0,12}说/.test(title);
-      const isReason = /原因|理由|为什么/.test(title);
-      const fields = question.querySelectorAll('textarea, input[type="text"]');
-      for (const field of fields) {
-        if (!isVisible(field) || !isEditable(field)) continue;
-        if (isSuggestion && !isReason && field.placeholder !== '请输入填空项内容') {
-          if (!field.value.trim() && (manual || !attemptedSuggestions.has(field))) {
-            attemptedSuggestions.add(field);
-            setFieldValue(field, '无');
-          }
-          if (field.value.trim()) suggestions++;
-          else review++;
-        } else if (!field.value.trim()) {
-          review++;
-        }
+      const preferred = counts.ratingIndex++ % 2 === 0 ? agree : stronglyAgree;
+      if (!radios.some(radio => radio.checked)) {
+        const available = allowed.filter(isEditable);
+        const choice = available.find(radio => rateText(radio) === preferred) || available[0];
+        choice?.click();
       }
-
-      const checkboxes = Array.from(question.querySelectorAll('input[type="checkbox"]'));
-      if (checkboxes.some(box => isVisible(box.closest('label') || box) && isEditable(box))
-          && !checkboxes.some(box => box.checked)) review++;
+      if (allowed.some(radio => radio.checked)) counts.ratings++;
+      else if (radios.some(isEditable)) counts.review++;
     }
-    return [
-      ratings ? `已选 ${ratings} 项` : '',
-      suggestions ? `建议已填 ${suggestions} 项` : '',
-      review ? `需检查 ${review} 项` : '',
-    ].filter(Boolean).join(' · ') || '请检查问卷中的题目。';
+
+    const title = question.querySelector(selectors.title)?.textContent || '';
+    const isSuggestion = /建议|意见|改进|有待改善|不足|想对.{0,12}说/.test(title);
+    const isReason = /原因|理由|为什么/.test(title);
+    const fields = question.querySelectorAll('textarea, input[type="text"]');
+    for (const field of fields) {
+      if (!isVisible(field) || !isEditable(field)) continue;
+      if (isSuggestion && !isReason && field.placeholder !== '请输入填空项内容') {
+        if (!field.value.trim()) setFieldValue(field, '无');
+        if (field.value.trim()) counts.suggestions++;
+        else counts.review++;
+      } else if (!field.value.trim()) {
+        counts.review++;
+      }
+    }
+
+    const checkboxes = Array.from(question.querySelectorAll('input[type="checkbox"]'));
+    if (checkboxes.some(box => isVisible(box.closest('label') || box) && isEditable(box))
+        && !checkboxes.some(box => box.checked)) counts.review++;
   }
 
   function setFieldValue(field, value) {
